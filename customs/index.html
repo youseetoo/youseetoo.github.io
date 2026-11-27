@@ -46,6 +46,7 @@
     .note.warn{border-left-color:var(--danger);background:rgba(185,28,28,.06)}
     .derived{font-size:12px;line-height:1.5;color:var(--muted);border:1px dashed var(--border);border-radius:10px;padding:8px 10px;margin:8px 0}
     .derived b{color:var(--text)}
+    input:invalid,textarea:invalid{border-color:var(--danger);box-shadow:0 0 0 2px rgba(185,28,28,.12)}
   </style>
 </head>
 <body>
@@ -57,11 +58,12 @@
   <div class="card" style="margin-top:12px">
     <div class="actions" style="margin-top:0">
       <div class="file">
-        <label style="min-width:180px;color:var(--muted)">Import existing IAA XML</label>
+        <label style="min-width:180px;color:var(--muted)">Import IAA XML or Odoo invoice XML</label>
         <input id="xmlFile" type="file" accept=".xml,application/xml,text/xml" />
         <button class="ghost" id="btnImport">Import</button>
       </div>
       <div class="small">Export uses an embedded known-good IAA-Plus template and only replaces values inside it. Import fills the form from a selected XML.</div>
+      <div class="small"><b>Odoo:</b> on the invoice, <i>Send &amp; Print</i> with XRechnung / Peppol BIS3 (UBL) or Factur-X, then download the XML attachment and import it here. Odoo's XML has no HS code, weights or origin: check those per product. Fields in <b style="color:var(--danger)">red</b> are empty, too long or in the wrong format for ATLAS (hover for the rule).</div>
     </div>
     <div class="small" style="margin-top:10px">This page prepares the XML for IAA-Plus. It does not generate the ABD itself. MRN and ABD are created by ATLAS only after the declaration has been accepted and released.</div>
   </div>
@@ -291,7 +293,7 @@
         <h2 style="margin:16px 0 0">Products (Goods items)</h2>
         <button class="iconbtn" id="btnAddProduct" title="Add product">+</button>
       </div>
-      <div class="small">Commodity code must be 8 digits (default: 90230080). Gross and net in kg. Statistical value = total invoice amount ÷ number of items.</div>
+      <div class="small">Commodity code must be 8 digits (default: 90230080). Gross and net in kg. Statistical value = invoice value of the item (the Odoo import uses the line net amount).</div>
       <div id="products" class="products" style="margin-top:10px"></div>
     </div>
   </div>
@@ -320,6 +322,53 @@
 
     function val(id){ return document.getElementById(id).value.trim(); }
     function setVal(id, v){ const el = document.getElementById(id); if (el) el.value = v ?? ""; }
+
+    // ATLAS AES data formats (UZK-DA Anhang B): field id or product key -> [pattern, rule shown on hover, optional].
+    // `pattern` instead of `maxlength` because only pattern also flags values set by an import.
+    const CC = ["[A-Z]{2}", "2 Großbuchstaben (ISO 3166)"];
+    const MASS = ["(?!0*\\.?0*$)\\d{1,10}(\\.\\d{1,6})?", "kg > 0, Punkt als Dezimaltrenner, max. 6 Nachkommastellen"];
+    const len = n => [".{1," + n + "}", "1–" + n + " Zeichen"];
+    const FORMATS = {
+      lrn: len(22), currency: ["[A-Z]{3}", "3 Großbuchstaben (ISO 4217)"],
+      totalAmount: ["\\d{1,14}(\\.\\d{1,2})?", "Betrag, Punkt als Dezimaltrenner, max. 2 Nachkommastellen"],
+      vermerkText: len(512), destCountry: CC, incoterm: ["[A-Z]{3}", "3 Großbuchstaben, z.B. DAP"],
+      unlocode: ["[A-Z]{2}[A-Z0-9]{3}", "5 Zeichen, z.B. KRICN (optional: leer = Land + Ort)", true],
+      incotermPlace: len(35), depPlate: len(35), depNat: CC, xbPlate: len(35), xbNat: CC,
+      route1: CC, route2: CC, route3: [...CC, true],
+      logStreet: len(70), logZip: len(17), logCity: len(35), logCountry: CC,
+      consName: len(70), consStreet: len(70), consZip: len(17), consCity: len(35), consCountry: CC,
+      hs8: ["\\d{8}", "8 Ziffern"], origin: CC, netMass: MASS, grossMass: MASS,
+      statValue: ["\\d{1,16}(\\.\\d{1,2})?", "Betrag, Punkt als Dezimaltrenner, max. 2 Nachkommastellen"],
+      packagesType: ["[A-Z0-9]{2}", "2 Zeichen, z.B. PC"], packagesCount: ["\\d{1,8}", "Anzahl, max. 8 Ziffern"],
+      shippingMarks: len(512)
+    };
+    const DESC_MAX = 512; // textarea has no `pattern`
+    function checkDesc(el){
+      el.setCustomValidity(el.value.trim() && el.value.length <= DESC_MAX ? "" : "1–" + DESC_MAX + " Zeichen");
+      el.title = "1–" + DESC_MAX + " Zeichen";
+    }
+    function applyFormats(root){
+      root.querySelectorAll("input").forEach(el => {
+        const f = FORMATS[el.id || el.dataset.k];
+        if (!f) return;
+        [el.pattern, el.title, el.required] = [f[0], f[1], !f[2]];
+      });
+      root.querySelectorAll("textarea[data-k='description']").forEach(checkDesc);
+    }
+
+    // Generate only from a form ATLAS will accept; hidden fields are not in the XML.
+    function checkedXml(){
+      const bad = [...document.querySelectorAll("input:invalid, textarea:invalid")].filter(el => !el.closest("[hidden]"));
+      if (bad.length){
+        bad[0].focus();
+        throw new Error("Bitte die rot markierten Felder korrigieren:\n" + bad.map(el => {
+          const label = el.closest(".row,.field").querySelector("label,span").firstChild.textContent.trim();
+          const item = el.dataset.i ? "Produkt " + (Number(el.dataset.i) + 1) + " – " : "";
+          return "• " + item + label + ": " + el.title + " (aktuell " + el.value.length + " Zeichen)";
+        }).join("\n"));
+      }
+      return generateXml();
+    }
 
     const state = {
       products: [
@@ -487,7 +536,7 @@
             </div>
 
             <div class="field" style="grid-column:1 / span 2">
-              <span>Statistical value <span class="tag edit">Edit</span> <span style="font-size:11px;color:var(--muted)">(= total invoice amount ÷ number of items)</span></span>
+              <span>Statistical value <span class="tag edit">Edit</span> <span style="font-size:11px;color:var(--muted)">(= invoice value of this item)</span></span>
               <input class="edit-primary" data-k="statValue" data-i="${idx}" value="${escXml(p.statValue)}" />
             </div>
 
@@ -513,6 +562,7 @@
         `;
         wrap.appendChild(el);
       });
+      applyFormats(wrap);
 
       wrap.querySelectorAll("[data-remove]").forEach(btn => {
         btn.addEventListener("click", () => {
@@ -534,10 +584,7 @@
           const i = Number(inp.getAttribute("data-i"));
           const k = inp.getAttribute("data-k");
           state.products[i][k] = inp.value;
-          // keep shippingMarks default synced with LRN if empty
-          if (k === "hs8") {
-            // no-op
-          }
+          if (k === "description") checkDesc(inp);
         });
       });
     }
@@ -642,6 +689,8 @@ function xText(ctx, xpath) {
       setText(doc, "//*[local-name()='DeliveryTerms']/*[local-name()='UNLocode']", val("unlocode"));
       setText(doc, "//*[local-name()='DeliveryTerms']/*[local-name()='location']", val("incotermPlace"));
       setText(doc, "//*[local-name()='DeliveryTerms']/*[local-name()='country']", val("destCountry"));
+      // UN/LOCODE is optional when country + location are given; an empty element would be rejected.
+      if (!val("unlocode")) removeAll(xFirst(doc, "//*[local-name()='DeliveryTerms']"), "UNLocode");
 
       // Consignment transport modes
       setText(doc, "//*[local-name()='Consignment']/*[local-name()='modeOfTransportAtTheBorder']", val("modeBorder"));
@@ -832,7 +881,7 @@ function xText(ctx, xpath) {
 
     document.getElementById("btnGenerate").addEventListener("click", () => {
       try {
-        setOutput(generateXml());
+        setOutput(checkedXml());
       } catch (e) {
         alert(String(e));
       }
@@ -841,7 +890,7 @@ function xText(ctx, xpath) {
     document.getElementById("btnDownload").addEventListener("click", () => {
       let xml;
       try {
-        xml = window.__lastXml || generateXml();
+        xml = checkedXml();
       } catch (e) {
         alert(String(e));
         return;
@@ -861,7 +910,7 @@ function xText(ctx, xpath) {
     document.getElementById("btnCopy").addEventListener("click", async () => {
       let xml;
       try {
-        xml = window.__lastXml || generateXml();
+        xml = checkedXml();
       } catch (e) {
         alert(String(e));
         return;
@@ -968,12 +1017,65 @@ function xText(ctx, xpath) {
       setOutput(generateXml());
     }
 
+    // Odoo e-invoice XML: UBL (XRechnung / Peppol BIS3) or CII (Factur-X). Each lookup lists
+    // the UBL path and the CII path. Odoo exports no HS code, weight or origin, so those keep
+    // the defaults or stay empty (red) for the user.
+    const L = n => "*[local-name()='" + n + "']";
+    const P = (...names) => names.map(L).join("/");
+    function firstText(ctx, ...xpaths){
+      for (const xp of xpaths){ const t = ctx ? xText(ctx, xp) : ""; if (t) return t; }
+      return "";
+    }
+
+    function importOdooInvoice(doc){
+      const NAME = [P("PartyName","Name"), L("Name"), P("PartyLegalEntity","RegistrationName")];
+      const buyer = xFirst(doc, "//" + P("AccountingCustomerParty","Party") + " | //" + L("BuyerTradeParty"));
+      // Consignee = Odoo delivery address (partner_shipping_id); the buyer only as fallback.
+      const shipTo = xFirst(doc, "//" + P("Delivery","DeliveryParty") + " | //" + L("ShipToTradeParty"));
+      const addr = xFirst(doc, "//" + P("Delivery","DeliveryLocation","Address") + " | //" + P("ShipToTradeParty","PostalTradeAddress"))
+        || (buyer && xFirst(buyer, L("PostalAddress") + " | " + L("PostalTradeAddress")));
+      const country = firstText(addr, P("Country","IdentificationCode"), L("CountryID"));
+      const city = firstText(addr, L("CityName"));
+
+      setVal("lrn", firstText(doc, "/*/" + L("ID"), "//" + P("ExchangedDocument","ID")));
+      setVal("currency", firstText(doc, "/*/" + L("DocumentCurrencyCode"), "//" + L("InvoiceCurrencyCode")) || "EUR");
+      setVal("totalAmount", firstText(doc, "//" + P("LegalMonetaryTotal","TaxInclusiveAmount"), "//" + L("GrandTotalAmount")));
+      setVal("consName", firstText(shipTo, ...NAME) || firstText(buyer, ...NAME));
+      setVal("consStreet", firstText(addr, L("StreetName"), L("LineOne")));
+      setVal("consZip", firstText(addr, L("PostalZone"), L("PostcodeCode")));
+      setVal("consCity", city);
+      ["consCountry","destCountry","route2"].forEach(id => setVal(id, country));
+      setVal("incotermPlace", city);
+      setVal("unlocode", "");
+
+      const lines = xAll(doc, "//" + L("InvoiceLine") + " | //" + L("IncludedSupplyChainTradeLineItem"));
+      if (lines.length) state.products = lines.map(l => ({
+        hs8: "90230080", origin: "DE", netMass: "", grossMass: "",
+        statValue: firstText(l, L("LineExtensionAmount"), ".//" + L("LineTotalAmount")),
+        // Odoo line label: "[SKU] Product, long description" -> drop the SKU, flatten newlines
+        description: firstText(l, P("Item","Description"), P("Item","Name"),
+            P("SpecifiedTradeProduct","Description"), P("SpecifiedTradeProduct","Name"))
+          .replace(/^\[[^\]]*\]\s*/, "").replace(/\s+/g, " ").trim(),
+        packagesType: "PC", packagesCount: "1", shippingMarks: val("lrn")
+      }));
+
+      renderProducts();
+      syncProcedureUi();
+      try { setOutput(generateXml()); } catch (e) { /* procedure checks run again on Generate */ }
+      alert("Odoo-Rechnung " + val("lrn") + " geladen: " + lines.length + " Position(en).\n\n" +
+        "Noch zu tun:\n• Versand-/Service-Positionen mit x entfernen\n• Gewichte (netto/brutto) je Position eintragen\n" +
+        "• Zolltarifnummer, Ursprungsland und Warenbeschreibung prüfen\n• Alle rot markierten Felder korrigieren");
+    }
+
     document.getElementById("btnImport").addEventListener("click", async () => {
       const f = document.getElementById("xmlFile").files[0];
       if (!f) { alert("Select an XML file first."); return; }
       const txt = await f.text();
-      importXmlText(txt);
+      const doc = new DOMParser().parseFromString(txt, "application/xml");
+      if (["Invoice","CrossIndustryInvoice"].includes(doc.documentElement.localName)) importOdooInvoice(doc);
+      else importXmlText(txt);
     });
+    document.getElementById("xmlFile").addEventListener("change", () => document.getElementById("btnImport").click());
 
     // Initialize date fields to sensible defaults
     function initDates(){
@@ -1003,6 +1105,7 @@ function xText(ctx, xpath) {
     });
 
     // init
+    applyFormats(document);
     initDates();
     renderProducts();
     syncProcedureUi();
