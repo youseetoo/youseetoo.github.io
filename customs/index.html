@@ -58,12 +58,20 @@
   <div class="card" style="margin-top:12px">
     <div class="actions" style="margin-top:0">
       <div class="file">
-        <label style="min-width:180px;color:var(--muted)">Import IAA XML or Odoo invoice XML</label>
-        <input id="xmlFile" type="file" accept=".xml,application/xml,text/xml" />
+        <label style="min-width:180px;color:var(--muted)">Import Odoo order CSV, Odoo invoice XML or IAA XML</label>
+        <input id="xmlFile" type="file" accept=".csv,text/csv,.xml,application/xml,text/xml" />
         <button class="ghost" id="btnImport">Import</button>
       </div>
       <div class="small">Export uses an embedded known-good IAA-Plus template and only replaces values inside it. Import fills the form from a selected XML.</div>
-      <div class="small"><b>Odoo:</b> on the invoice, <i>Send &amp; Print</i> with XRechnung / Peppol BIS3 (UBL) or Factur-X, then download the XML attachment and import it here. Odoo's XML has no HS code, weights or origin: check those per product. Fields in <b style="color:var(--danger)">red</b> are empty, too long or in the wrong format for ATLAS (hover for the rule).</div>
+      <div class="small"><b>Odoo sale order (before invoicing):</b> Verkauf → Aufträge (list view) → tick the order → ⚙ Aktionen → Exportieren → template <b>Zoll IAA</b> → format <b>CSV</b> → import the file here. Net weight, HS code and origin come from the product in Odoo; shipping lines are skipped.
+        <b>Posted invoice:</b> <i>Send &amp; Print</i> with XRechnung / Factur-X, download the XML attachment and import it (no weights, HS code or origin in there).
+        Fields in <b style="color:var(--danger)">red</b> are empty, too long or in the wrong format for ATLAS (hover for the rule).</div>
+      <details class="small">
+        <summary>One-time setup of the Odoo export template „Zoll IAA“</summary>
+        In the export dialog: untick „importkompatibler Export“, remove the default fields, then add exactly these fields <b>in this order</b> (turn on developer mode, <span class="mono">?debug=1</span>, to see the technical names), and save the list as template „Zoll IAA“. The page reads the columns by position. Column 11 may be swapped for another text field, e.g. <span class="mono">order_line/product_id/description_pickingout</span>, if you keep a short customs description on the product.
+        <ol id="soColumns" class="mono"></ol>
+        Products need <i>Gewicht</i> (kg), <i>HS-Code</i> and <i>Ursprung der Waren</i> filled in (Inventory tab of the product) for those values to come through.
+      </details>
     </div>
     <div class="small" style="margin-top:10px">This page prepares the XML for IAA-Plus. It does not generate the ABD itself. MRN and ABD are created by ATLAS only after the declaration has been accepted and released.</div>
   </div>
@@ -1052,25 +1060,112 @@ function xText(ctx, xpath) {
       if (lines.length) state.products = lines.map(l => ({
         hs8: "90230080", origin: "DE", netMass: "", grossMass: "",
         statValue: firstText(l, L("LineExtensionAmount"), ".//" + L("LineTotalAmount")),
-        // Odoo line label: "[SKU] Product, long description" -> drop the SKU, flatten newlines
-        description: firstText(l, P("Item","Description"), P("Item","Name"),
-            P("SpecifiedTradeProduct","Description"), P("SpecifiedTradeProduct","Name"))
-          .replace(/^\[[^\]]*\]\s*/, "").replace(/\s+/g, " ").trim(),
+        description: cleanDesc(firstText(l, P("Item","Description"), P("Item","Name"),
+            P("SpecifiedTradeProduct","Description"), P("SpecifiedTradeProduct","Name"))),
         packagesType: "PC", packagesCount: "1", shippingMarks: val("lrn")
       }));
 
+      finishOdooImport("Odoo-Rechnung " + val("lrn") + " geladen: " + lines.length + " Position(en).\n\n" +
+        "Noch zu tun:\n• Versand-/Service-Positionen mit x entfernen\n• Gewichte (netto/brutto) je Position eintragen\n" +
+        "• Zolltarifnummer, Ursprungsland und Warenbeschreibung prüfen\n• Alle rot markierten Felder korrigieren");
+    }
+
+    // Odoo line label: "[SKU] Product\nlong description" -> drop the SKU, flatten newlines
+    function cleanDesc(s){ return String(s || "").replace(/^\[[^\]]*\]\s*/, "").replace(/\s+/g, " ").trim(); }
+
+    function finishOdooImport(msg){
       renderProducts();
       syncProcedureUi();
       try { setOutput(generateXml()); } catch (e) { /* procedure checks run again on Generate */ }
-      alert("Odoo-Rechnung " + val("lrn") + " geladen: " + lines.length + " Position(en).\n\n" +
-        "Noch zu tun:\n• Versand-/Service-Positionen mit x entfernen\n• Gewichte (netto/brutto) je Position eintragen\n" +
-        "• Zolltarifnummer, Ursprungsland und Warenbeschreibung prüfen\n• Alle rot markierten Felder korrigieren");
+      alert(msg);
+    }
+
+    // Odoo sale order CSV (list view → Aktionen → Exportieren, template "Zoll IAA", format CSV,
+    // not import-compatible). Odoo writes the order fields + first line in row 1 and one row per
+    // further order line with the order columns empty. Headers are translated labels, so the
+    // columns are read by position, in exactly this order:
+    const SO_COLUMNS = ["name", "currency_id", "amount_total", "incoterm/code", "incoterm_location",
+      "partner_shipping_id", "partner_shipping_id/street", "partner_shipping_id/zip",
+      "partner_shipping_id/city", "partner_shipping_id/country_id/code",
+      "order_line/name", "order_line/product_uom_qty", "order_line/price_subtotal", "order_line/is_delivery",
+      "order_line/product_id/weight", "order_line/product_id/hs_code", "order_line/product_id/country_of_origin/code"];
+
+    // RFC 4180: quoted fields may contain commas, quotes ("") and newlines.
+    function parseCsv(text){
+      const rows = [[]];
+      let f = "", q = false;
+      for (let i = 0; i < text.length; i++){
+        const c = text[i];
+        if (q){
+          if (c !== '"') f += c;
+          else if (text[i + 1] === '"'){ f += '"'; i++; }
+          else q = false;
+        }
+        else if (c === '"') q = true;
+        else if (c === ","){ rows.at(-1).push(f); f = ""; }
+        else if (c === "\n"){ rows.at(-1).push(f); f = ""; rows.push([]); }
+        else if (c !== "\r") f += c;
+      }
+      rows.at(-1).push(f);
+      return rows.filter(r => r.length > 1 || r[0]);
+    }
+
+    function importOdooSaleCsv(text){
+      const rows = parseCsv(text.replace(/^﻿/, ""));
+      if ((rows[0] || []).length !== SO_COLUMNS.length || rows.length < 2){
+        alert("Unerwartetes CSV: " + (rows[0] || []).length + " Spalten statt " + SO_COLUMNS.length +
+          ".\nDie Odoo-Exportvorlage „Zoll IAA“ braucht genau diese Felder in dieser Reihenfolge:\n\n" + SO_COLUMNS.join("\n"));
+        return;
+      }
+      // Odoo prefixes text starting with = + - with ' against spreadsheet formulas.
+      const rec = r => Object.fromEntries(SO_COLUMNS.map((c, i) => [c, (r[i] || "").replace(/^'(?=[=+-])/, "")]));
+      const data = rows.slice(1);
+      const next = data.findIndex((r, i) => i > 0 && r[0]);   // a second exported order starts here
+      const lines = (next === -1 ? data : data.slice(0, next)).map(rec);
+      const o = lines[0];
+      const money = s => s === "" ? "" : Number(s).toFixed(2);
+      const city = o["partner_shipping_id/city"];
+      const country = o["partner_shipping_id/country_id/code"];
+
+      setVal("lrn", o.name);
+      setVal("currency", o.currency_id || "EUR");
+      setVal("totalAmount", money(o.amount_total));
+      if (o["incoterm/code"]) setVal("incoterm", o["incoterm/code"]);
+      setVal("incotermPlace", o.incoterm_location || city);
+      setVal("unlocode", "");
+      setVal("consName", o.partner_shipping_id);
+      setVal("consStreet", o["partner_shipping_id/street"]);
+      setVal("consZip", o["partner_shipping_id/zip"]);
+      setVal("consCity", city);
+      ["consCountry","destCountry","route2"].forEach(id => setVal(id, country));
+
+      // Skip section/note lines (quantity 0) and the shipping line.
+      const goods = lines.filter(l => Number(l["order_line/product_uom_qty"]) > 0 && l["order_line/is_delivery"] !== "True");
+      if (goods.length) state.products = goods.map(l => {
+        const net = Number(l["order_line/product_id/weight"]) * Number(l["order_line/product_uom_qty"]);
+        return {
+          hs8: l["order_line/product_id/hs_code"].replace(/\D/g, "").slice(0, 8) || "90230080",
+          origin: l["order_line/product_id/country_of_origin/code"] || "DE",
+          netMass: net > 0 ? String(Math.round(net * 1e6) / 1e6) : "",
+          grossMass: "",
+          statValue: money(l["order_line/price_subtotal"]),
+          description: cleanDesc(l["order_line/name"]),
+          packagesType: "PC", packagesCount: "1", shippingMarks: o.name
+        };
+      });
+
+      finishOdooImport("Odoo-Auftrag " + o.name + " geladen: " + goods.length + " Warenposition(en)" +
+        (next === -1 ? "" : " (nur der erste Auftrag im CSV)") + ".\n\n" +
+        "Noch zu tun:\n• Bruttogewicht je Position eintragen\n• Alle rot markierten Felder korrigieren (z.B. zu lange Beschreibung)\n" +
+        "• Zolltarifnummer und Ursprung prüfen, wenn sie am Produkt in Odoo fehlen (Standard 90230080 / DE)");
     }
 
     document.getElementById("btnImport").addEventListener("click", async () => {
       const f = document.getElementById("xmlFile").files[0];
       if (!f) { alert("Select an XML file first."); return; }
       const txt = await f.text();
+      if (txt.startsWith("PK")) { alert("Das ist eine XLSX-Datei. Bitte in Odoo im Export-Dialog das Format CSV wählen."); return; }
+      if (!txt.trimStart().startsWith("<")) { importOdooSaleCsv(txt); return; }
       const doc = new DOMParser().parseFromString(txt, "application/xml");
       if (["Invoice","CrossIndustryInvoice"].includes(doc.documentElement.localName)) importOdooInvoice(doc);
       else importXmlText(txt);
@@ -1105,6 +1200,7 @@ function xText(ctx, xpath) {
     });
 
     // init
+    document.getElementById("soColumns").innerHTML = SO_COLUMNS.map(c => "<li>" + c + "</li>").join("");
     applyFormats(document);
     initDates();
     renderProducts();
