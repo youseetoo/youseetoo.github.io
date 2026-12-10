@@ -1,7 +1,7 @@
 {
   "files": {
     "main.css": "/imswitch/ui/static/css/main.1b88ad55.css",
-    "main.js": "/imswitch/ui/static/js/main.f78f1b1f.js",
+    "main.js": "/imswitch/ui/static/js/main.c62c505e.js",
     "static/js/794.8da620fe.chunk.js": "/imswitch/ui/static/js/794.8da620fe.chunk.js",
     "static/js/485.db094124.chunk.js": "/imswitch/ui/static/js/485.db094124.chunk.js",
     "static/js/852.8e82e5d2.chunk.js": "/imswitch/ui/static/js/852.8e82e5d2.chunk.js",
@@ -11,6 +11,6 @@
   },
   "entrypoints": [
     "static/css/main.1b88ad55.css",
-    "static/js/main.f78f1b1f.js"
+    "static/js/main.c62c505e.js"
   ]
 }
